@@ -90,6 +90,7 @@ def day_features(day: pl.DataFrame, tick: float, lot: int) -> pl.DataFrame:
         (pl.col("msg_type") == "AMEND").sum().alias("n_amend"),
         (pl.col("msg_type") == "TRADE").sum().alias("n_fill"),
         pl.col("size").filter(pl.col("msg_type") == "TRADE").sum().alias("vol_filled"),
+        pl.col("i").filter(pl.col("msg_type") == "TRADE").min().alias("i_fill0"),
     )
     aggr = (
         day.filter(pl.col("aggressor_order_id").is_not_null())
@@ -149,6 +150,44 @@ def day_features(day: pl.DataFrame, tick: float, lot: int) -> pl.DataFrame:
     gap_tr_cancel = np.where(last_cancel & has_prev, (t[ie] - t[prev_tr]) / MS, np.nan)
     prev_tr_opp = np.where(last_cancel & has_prev, (side[prev_tr] == -sd).astype(np.float64), np.nan)
     prev_tr_after_place = np.where(last_cancel & has_prev, (prev_tr > i0).astype(np.float64), np.nan)
+    # The genuine order a spoof helps: placed on the OTHER side shortly before (or just after) this
+    # order, and filled while this order was alive. Decoy layers usually have no such fill.
+    fill0 = o["i_fill0"].to_numpy()
+    has_fill = ~np.isnan(fill0.astype(np.float64)) if fill0.dtype.kind == "f" else o["i_fill0"].is_not_null().to_numpy()
+    f0 = np.where(has_fill, np.nan_to_num(fill0.astype(np.float64), nan=0).astype(np.int64), -1)
+    helped = np.zeros(len(i0))
+    helped_vol = np.zeros(len(i0))
+    helped_gap = np.full(len(i0), np.nan)
+    t_place = t[i0]
+    for sgn in (1, -1):
+        cand = np.flatnonzero((sd == -sgn) & has_fill)       # filled orders on the other side
+        if not len(cand):
+            continue
+        oc = cand[np.argsort(t_place[cand], kind="stable")]
+        tc = t_place[oc]
+        q = np.flatnonzero(sd == sgn)
+        lo = np.searchsorted(tc, t_place[q] - 5000 * MS, side="left")
+        hi = np.searchsorted(tc, t_place[q] + 200 * MS, side="right")
+        for k, a, b in zip(q, lo, hi):
+            if b <= a:
+                continue
+            c = oc[a:b]
+            ok = (f0[c] > i0[k]) & (f0[c] <= ie[k])
+            if ok.any():
+                helped[k] = ok.sum()
+                helped_vol[k] = s0[c[ok]].sum() / max(s0[k], 1)
+                if last_cancel[k]:
+                    helped_gap[k] = (t[ie[k]] - t[f0[c[ok]].max()]) / MS
+    # last trade on the SAME resting side before the cancel (spoofer selling with a market order hits
+    # resting orders on the spoof's own side)
+    gap_same = np.full(len(i0), np.nan)
+    for sgn in (1, -1):
+        ti = np.flatnonzero(is_tr & (side == sgn))
+        q = last_cancel & (sd == sgn)
+        if len(ti) and q.any():
+            k = np.searchsorted(ti, ie[q], side="left") - 1
+            prev = ti[np.clip(k, 0, None)]
+            gap_same[q] = np.where((k >= 0) & (prev > i0[q]), (t[ie[q]] - t[prev]) / MS, np.nan)
     gap_opp = np.full(len(i0), np.nan)
     for sgn in (1, -1):
         # trades resting on the side opposite to orders of side sgn
@@ -197,6 +236,11 @@ def day_features(day: pl.DataFrame, tick: float, lot: int) -> pl.DataFrame:
         "life_rank": life_rank,
         "ended_cancel": last_cancel.astype(np.float64),
         "still_open": still_open.astype(np.float64),
+        "helped_n": helped,
+        "helped_vol_rel": helped_vol,
+        "helped_gap_ms": helped_gap,
+        "log_helped_gap": np.log1p(np.nan_to_num(helped_gap, nan=1e7)),
+        "gap_same_tr_cancel_ms": gap_same,
         "gap_opp_tr_cancel_ms": gap_opp,
         "log_gap_opp_tr_cancel": np.log1p(np.nan_to_num(gap_opp, nan=1e7)),
         "fill_frac": filled / np.maximum(s0, 1),
@@ -241,7 +285,8 @@ def day_features(day: pl.DataFrame, tick: float, lot: int) -> pl.DataFrame:
 FEATURES = [
     "side", "dist_ticks", "dist_opp_ticks", "spread_ticks", "size_lots", "log_size_rel_med",
     "size_rank", "size_vs_lvl1", "size_vs_depth", "cnt1_same", "imb_before", "imb_after",
-    "imb_shift", "log_life_ms", "life_rank", "ended_cancel", "still_open", "gap_opp_tr_cancel_ms",
+    "imb_shift", "log_life_ms", "life_rank", "ended_cancel", "still_open", "helped_n", "helped_vol_rel",
+    "helped_gap_ms", "log_helped_gap", "gap_same_tr_cancel_ms", "gap_opp_tr_cancel_ms",
     "log_gap_opp_tr_cancel", "fill_frac", "n_place", "n_cancel",
     "n_amend", "n_aggr", "reprice_ticks", "size_growth", "tr_same_life", "tr_opp_life",
     "vol_opp_rel", "vol_same_rel", "opp_share", "mid_move_ticks", "pl_same_life", "cx_same_life",

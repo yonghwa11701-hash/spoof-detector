@@ -65,3 +65,12 @@ def test_neighbour_features_see_the_episode():
     assert abs(g.loc["s1", "nb_cx200_sum"] - 0.8) < 1e-9   # its co-layer s2, not itself
     assert abs(g.loc["a", "nb_pl1000_sum"] - 1.7) < 1e-9   # bid 'a' sees both spoof layers
     assert g.loc["b", "nb_opp1000_sum"] > 1.6              # the genuine ask sees spoofs opposite
+
+
+def test_genuine_order_link():
+    f = day_features(_day(), 0.1, 100).to_pandas().set_index("order_id")
+    # ask 'b' (placed 1 ms before the spoofs) fills at 50 ms while s1 is alive; s1 is pulled 10 ms later
+    assert f.loc["s1", "helped_n"] == 1 and f.loc["s1", "helped_gap_ms"] == 10
+    assert f.loc["a", "helped_n"] == 1            # 'a' was alive too (it never cancelled)
+    assert np.isnan(f.loc["a", "helped_gap_ms"])  # but it was not pulled after the fill
+    assert f.loc["c", "helped_n"] == 0
